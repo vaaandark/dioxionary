@@ -1,10 +1,10 @@
 //! History query and addition using [sqlite](https://sqlite.org/index.html).
 use anyhow::{Context, Result};
 use chrono::Utc;
-use dirs::cache_dir;
+use dirs::{cache_dir, data_local_dir};
 use prettytable::{Attr, Cell, Row, Table};
 use rusqlite::Connection;
-use std::fs::create_dir;
+use std::fs::{self, create_dir_all};
 use std::path::PathBuf;
 
 use crate::dict::DifficultyLevel;
@@ -13,22 +13,49 @@ use crate::dict::DifficultyLevel;
 pub static ALLOWED_DIFFICULTY_LEVELS: [&str; 7] =
     ["CET4", "CET6", "TOEFL", "IELTS", "GMAT", "GRE", "SAT"];
 
-/// Check and generate cache directory path.
-fn ensure_cache_directory() -> Result<PathBuf> {
-    let mut path = cache_dir().with_context(|| "Couldn't find cache directory")?;
-    path.push("dioxionary");
-    if !path.exists() {
-        create_dir(&path).with_context(|| format!("Failed to create directory {:?}", path))?;
+fn ensure_history_db_path_in(
+    data_root: PathBuf,
+    legacy_cache_root: Option<PathBuf>,
+) -> Result<PathBuf> {
+    let data_dir = data_root.join("dioxionary");
+    if !data_dir.exists() {
+        create_dir_all(&data_dir)
+            .with_context(|| format!("Failed to create directory {:?}", data_dir))?;
     }
-    path.push("dioxionary.db");
-    Ok(path)
+    let db_path = data_dir.join("dioxionary.db");
+
+    if !db_path.exists() {
+        if let Some(cache_root) = legacy_cache_root {
+            let legacy_path = cache_root.join("dioxionary").join("dioxionary.db");
+            if legacy_path.is_file()
+                && legacy_path != db_path
+                && fs::rename(&legacy_path, &db_path).is_err()
+            {
+                fs::copy(&legacy_path, &db_path).with_context(|| {
+                    format!(
+                        "Failed to migrate history database from {:?} to {:?}",
+                        legacy_path, db_path
+                    )
+                })?;
+                let _ = fs::remove_file(&legacy_path);
+            }
+        }
+    }
+
+    Ok(db_path)
+}
+
+/// Check and generate data directory path for history database.
+fn ensure_data_directory() -> Result<PathBuf> {
+    let data_root = data_local_dir().with_context(|| "Couldn't find local data directory")?;
+    ensure_history_db_path_in(data_root, cache_dir())
 }
 
 /// Insert history record.
 pub fn insert_history_record(word: &str, difficulty_levels: Vec<DifficultyLevel>) -> Result<()> {
     let date = Utc::now().timestamp();
 
-    let path = ensure_cache_directory()?;
+    let path = ensure_data_directory()?;
 
     let conn = Connection::open(path)?;
     conn.execute(
@@ -77,7 +104,7 @@ pub fn list_history_records(
     format_as_table: bool,
     max_column: usize,
 ) -> Result<()> {
-    let path = ensure_cache_directory()?;
+    let path = ensure_data_directory()?;
 
     let mut stmt = "SELECT WORD, DATE FROM HISTORY".to_string();
 
@@ -115,7 +142,7 @@ pub fn list_history_records(
 
 /// Count history of a word difficulty level or all levels.
 pub fn count_history_records() -> Result<()> {
-    let path = ensure_cache_directory()?;
+    let path = ensure_data_directory()?;
 
     let conn = Connection::open(path)?;
 
@@ -142,4 +169,66 @@ pub fn count_history_records() -> Result<()> {
     table.printstd();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "dioxionary-{}-{}-{}",
+            label,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn test_history_db_uses_data_local_dir() {
+        let temp_root = unique_temp_dir("data-dir");
+        let data_root = temp_root.join("share");
+        let cache_root = temp_root.join("cache");
+
+        let db_path = ensure_history_db_path_in(data_root.clone(), Some(cache_root))
+            .expect("resolve history db path");
+        assert_eq!(db_path, data_root.join("dioxionary").join("dioxionary.db"));
+        assert!(data_root.join("dioxionary").is_dir());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_ensure_data_directory_matches_dirs_data_local_dir() {
+        let db_path = ensure_data_directory().expect("resolve default data directory");
+        let expected = data_local_dir()
+            .expect("data_local_dir")
+            .join("dioxionary")
+            .join("dioxionary.db");
+        assert_eq!(db_path, expected);
+    }
+
+    #[test]
+    fn test_history_db_migrates_legacy_cache_file() {
+        let temp_root = unique_temp_dir("migrate");
+        let data_root = temp_root.join("share");
+        let cache_root = temp_root.join("cache");
+        let legacy_dir = cache_root.join("dioxionary");
+        create_dir_all(&legacy_dir).unwrap();
+        let legacy_db = legacy_dir.join("dioxionary.db");
+        fs::write(&legacy_db, b"legacy-history-bytes").unwrap();
+
+        let db_path = ensure_history_db_path_in(data_root.clone(), Some(cache_root))
+            .expect("migrate legacy db");
+        assert_eq!(db_path, data_root.join("dioxionary").join("dioxionary.db"));
+        assert_eq!(fs::read(&db_path).unwrap(), b"legacy-history-bytes");
+        assert!(!legacy_db.exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
 }
